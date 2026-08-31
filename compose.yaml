@@ -1,0 +1,28 @@
+services:
+  haldor2ics:
+    build: .
+    container_name: haldor2ics
+    restart: unless-stopped
+    ports:
+      - "${HALDOR2ICS_PORT:-8080}:8080"
+    # Read credentials directly from this file. Keeping them out of the
+    # interpolated environment block prevents stale PowerShell variables from
+    # overriding a newly rotated token saved in .env during initial setup.
+    env_file:
+      - .env
+    environment:
+      CALENDAR_NAME: "${CALENDAR_NAME:-Haldor}"
+      TZ: "${TZ:-Europe/Stockholm}"
+      HALDOR_TIMEZONE: "${HALDOR_TIMEZONE:-UTC}"
+      SYNC_INTERVAL_MINUTES: "${SYNC_INTERVAL_MINUTES:-30}"
+      DAYS_BACK: "${DAYS_BACK:-14}"
+      DAYS_FORWARD: "${DAYS_FORWARD:-90}"
+      SCHEDULE_CHUNK_DAYS: "${SCHEDULE_CHUNK_DAYS:-7}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+    volumes:
+      - haldor2ics-data:/data
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  haldor2ics-data:
