@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import signal
+import smtplib
+import ssl
 import tempfile
 import threading
 import urllib.error
@@ -14,6 +16,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,7 +29,7 @@ CLIENT_ID = "haldor.guardian.native"
 DATA_DIR = Path("/data")
 STATE_FILE = DATA_DIR / "state.json"
 CALENDAR_FILE = DATA_DIR / "calendar.ics"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 USER_AGENT = f"haldor2ics/{VERSION}"
 
 
@@ -48,6 +51,61 @@ def integer(name: str, default: int, minimum: int, maximum: int) -> int:
     return value
 
 
+def boolean(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, str(default)).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false")
+
+
+@dataclass(frozen=True)
+class EmailConfig:
+    host: str
+    port: int
+    username: str
+    password: str
+    sender: str
+    recipient: str
+    starttls: bool
+    ssl: bool
+    failure_threshold: int
+    cooldown_minutes: int
+    notify_recovery: bool
+
+    @classmethod
+    def from_environment(cls) -> "EmailConfig | None":
+        host = os.getenv("SMTP_HOST", "").strip()
+        recipient = os.getenv("SMTP_TO", "").strip()
+        if not host and not recipient:
+            return None
+        if not host or not recipient:
+            raise ValueError("SMTP_HOST and SMTP_TO must both be set to enable email alerts")
+        use_ssl = boolean("SMTP_SSL", False)
+        use_starttls = boolean("SMTP_STARTTLS", not use_ssl)
+        if use_ssl and use_starttls:
+            raise ValueError("SMTP_SSL and SMTP_STARTTLS cannot both be true")
+        username = os.getenv("SMTP_USERNAME", "").strip()
+        password = os.getenv("SMTP_PASSWORD", "")
+        sender = os.getenv("SMTP_FROM", "").strip() or username
+        if not sender:
+            raise ValueError("SMTP_FROM is required when SMTP_USERNAME is empty")
+        return cls(
+            host=host,
+            port=integer("SMTP_PORT", 465 if use_ssl else 587, 1, 65535),
+            username=username,
+            password=password,
+            sender=sender,
+            recipient=recipient,
+            starttls=use_starttls,
+            ssl=use_ssl,
+            failure_threshold=integer("ALERT_AFTER_FAILURES", 2, 1, 100),
+            cooldown_minutes=integer("ALERT_COOLDOWN_MINUTES", 360, 1, 10080),
+            notify_recovery=boolean("ALERT_ON_RECOVERY", True),
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     initial_refresh_token: str
@@ -59,6 +117,7 @@ class Config:
     days_back: int
     days_forward: int
     chunk_days: int
+    email: EmailConfig | None = None
 
     @classmethod
     def from_environment(cls) -> "Config":
@@ -78,6 +137,7 @@ class Config:
             days_back=integer("DAYS_BACK", 14, 0, 365),
             days_forward=integer("DAYS_FORWARD", 90, 1, 730),
             chunk_days=integer("SCHEDULE_CHUNK_DAYS", 7, 1, 31),
+            email=EmailConfig.from_environment(),
         )
 
 
@@ -85,7 +145,8 @@ def atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent, text=True)
     try:
-        os.fchmod(descriptor, mode)
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
             handle.flush()
@@ -110,6 +171,9 @@ class State:
             "last_success": None,
             "last_error": None,
             "event_count": 0,
+            "consecutive_failures": 0,
+            "alert_active": False,
+            "last_alert": None,
         }
         if STATE_FILE.exists():
             stored = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -136,6 +200,27 @@ class State:
     def public(self) -> dict[str, Any]:
         with self._lock:
             return {key: self.data.get(key) for key in ("last_attempt", "last_success", "last_error", "event_count")}
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self.data.get(key, default)
+
+
+def send_email(config: EmailConfig, subject: str, body: str) -> None:
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = config.sender
+    message["To"] = config.recipient
+    message.set_content(body)
+    context = ssl.create_default_context()
+    smtp_class = smtplib.SMTP_SSL if config.ssl else smtplib.SMTP
+    kwargs = {"context": context} if config.ssl else {}
+    with smtp_class(config.host, config.port, timeout=30, **kwargs) as client:
+        if config.starttls:
+            client.starttls(context=context)
+        if config.username:
+            client.login(config.username, config.password)
+        client.send_message(message)
 
 
 def request_json(url: str, *, data: dict[str, str] | None = None, access_token: str | None = None) -> Any:
@@ -330,6 +415,54 @@ class Application:
         self.stop = threading.Event()
         self.sync_lock = threading.Lock()
 
+    def notify(self, subject: str, body: str) -> bool:
+        if self.config.email is None:
+            return False
+        try:
+            send_email(self.config.email, subject, body)
+            logging.info("Email notification sent: %s", subject)
+            return True
+        except Exception as exc:
+            logging.error("Could not send email notification: %s", str(exc)[:300])
+            return False
+
+    def handle_failure_alert(self) -> None:
+        email = self.config.email
+        if email is None:
+            return
+        failures = int(self.state.get("consecutive_failures", 0))
+        if failures < email.failure_threshold:
+            return
+        now = datetime.now(timezone.utc)
+        last_alert = self.state.get("last_alert")
+        if last_alert:
+            try:
+                if now - datetime.fromisoformat(str(last_alert)) < timedelta(minutes=email.cooldown_minutes):
+                    return
+            except ValueError:
+                pass
+        body = (
+            f"Haldor2ics har misslyckats med {failures} synkroniseringar i rad.\n\n"
+            "Den senast fungerande kalendern behålls. Kontrollera /status och containerloggen.\n"
+            "Detta mejl innehåller avsiktligt inga tokens, student-ID:n eller kalenderadresser.\n"
+        )
+        if self.notify("Haldor2ics: synkroniseringsfel", body):
+            self.state.update(alert_active=True, last_alert=now.isoformat())
+
+    def handle_recovery_alert(self, previous_failures: int) -> None:
+        email = self.config.email
+        if email is None or not self.state.get("alert_active", False):
+            return
+        if not email.notify_recovery:
+            self.state.update(alert_active=False, last_alert=None)
+            return
+        body = (
+            f"Haldor2ics synkroniserar normalt igen efter {previous_failures} fel i rad.\n\n"
+            "Ingen åtgärd behövs.\n"
+        )
+        if self.notify("Haldor2ics: synkroniseringen fungerar igen", body):
+            self.state.update(alert_active=False, last_alert=None)
+
     def sync(self) -> None:
         if not self.sync_lock.acquire(blocking=False):
             return
@@ -351,12 +484,16 @@ class Application:
                 raise RuntimeError("Haldor returned no recognizable calendar events; keeping previous cache")
             atomic_write(CALENDAR_FILE, calendar, mode=0o644)
             completed = datetime.now(timezone.utc).isoformat()
-            self.state.update(last_success=completed, last_error=None, event_count=count)
+            previous_failures = int(self.state.get("consecutive_failures", 0))
+            self.state.update(last_success=completed, last_error=None, event_count=count, consecutive_failures=0)
             logging.info("Calendar synchronized successfully (%d events)", count)
+            self.handle_recovery_alert(previous_failures)
         except Exception as exc:
             message = str(exc)[:500]
             logging.error("Calendar synchronization failed: %s", message)
-            self.state.update(last_error=message)
+            failures = int(self.state.get("consecutive_failures", 0)) + 1
+            self.state.update(last_error=message, consecutive_failures=failures)
+            self.handle_failure_alert()
         finally:
             self.sync_lock.release()
 

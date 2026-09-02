@@ -2,6 +2,14 @@
 
 Projektet följer [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-09-02
+
+### Tillagt
+
+- Valfria SMTP-varningar efter ett konfigurerbart antal synkroniseringsfel.
+- Spärrtid för upprepade varningar och valfritt återställningsmejl.
+- Stöd för SMTP med STARTTLS, direkt TLS eller okrypterad anslutning.
+
 ## [0.1.0] - 2026-08-31
 
 Första publika versionen.

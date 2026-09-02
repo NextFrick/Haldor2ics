@@ -15,6 +15,7 @@ Tjänsten körs i en liten Docker-container, förnyar Haldor-sessionen automatis
 - Beständig cache som fortsätter fungera om Haldor tillfälligt ligger nere.
 - Stabilt aktivitets-ID när Haldor tillhandahåller ett ID.
 - Health- och statuskontroller utan tokens eller student-ID:n.
+- Valfria SMTP-varningar vid upprepade synkroniseringsfel och när tjänsten återhämtar sig.
 - Inga externa Python-beroenden.
 
 ## Du behöver
@@ -168,6 +169,37 @@ Ingen endpoint returnerar refresh-token, access-token eller student-ID.
 
 Kalenderklienten bestämmer själv hur ofta externa prenumerationer hämtas. En ändring kan därför visas senare än Haldor2ics eget synkroniseringsintervall.
 
+## E-postvarningar (valfritt)
+
+Haldor2ics kan skicka e-post direkt när flera synkroniseringar i rad har misslyckats. Funktionen reagerar på synkresultatet i programmet och behöver därför inte läsa eller tolka loggfilen. Lägg exempelvis följande i `.env` för en vanlig SMTP-server med STARTTLS:
+
+```dotenv
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USERNAME=anvandare@example.com
+SMTP_PASSWORD=app-losenord
+SMTP_FROM=anvandare@example.com
+SMTP_TO=du@example.com
+SMTP_STARTTLS=true
+SMTP_SSL=false
+ALERT_AFTER_FAILURES=2
+ALERT_COOLDOWN_MINUTES=360
+ALERT_ON_RECOVERY=true
+```
+
+Starta därefter om containern:
+
+```console
+docker compose up -d --build --force-recreate
+docker compose logs --tail=50
+```
+
+Lämna `SMTP_HOST` och `SMTP_TO` tomma för att stänga av funktionen. Port 587 med `SMTP_STARTTLS=true` är vanligast. För direkt TLS används normalt port 465 med `SMTP_SSL=true` och `SMTP_STARTTLS=false`. Om din server tillåter okrypterad SMTP kan båda sättas till `false`, men det rekommenderas endast på ett betrott internt nät.
+
+Standardinställningen skickar en varning efter två fel i rad, därefter högst en ny varning var sjätte timme så länge felet kvarstår. När synkroniseringen fungerar igen skickas ett återställningsmejl. Mejl innehåller inga tokens, student-ID:n eller kalenderadresser. SMTP-fel loggas separat och påverkar inte kalendercachen.
+
+En intern e-postvarning kan inte skickas om hela containern, servern eller internetanslutningen ligger nere. Använd gärna en extern övervakning av `/health` om även sådana avbrott ska upptäckas.
+
 ## Konfiguration
 
 | Variabel | Standard | Betydelse |
@@ -184,6 +216,17 @@ Kalenderklienten bestämmer själv hur ofta externa prenumerationer hämtas. En 
 | `SCHEDULE_CHUNK_DAYS` | `7` | Antal dagar per Haldor-anrop, högst 31 |
 | `HALDOR2ICS_PORT` | `8080` | Port som publiceras av Compose |
 | `LOG_LEVEL` | `INFO` | Loggnivå |
+| `SMTP_HOST` | avstängt | SMTP-server; tillsammans med `SMTP_TO` aktiverar detta varningar |
+| `SMTP_PORT` | `587` (`465` med SSL) | SMTP-port |
+| `SMTP_USERNAME` | tomt | Användarnamn; lämna tomt för server utan inloggning |
+| `SMTP_PASSWORD` | tomt | SMTP-lösenord eller app-lösenord |
+| `SMTP_FROM` | `SMTP_USERNAME` | Avsändaradress |
+| `SMTP_TO` | avstängt | Mottagaradress |
+| `SMTP_STARTTLS` | `true` | Uppgradera anslutningen med STARTTLS |
+| `SMTP_SSL` | `false` | Använd direkt TLS; kan inte kombineras med STARTTLS |
+| `ALERT_AFTER_FAILURES` | `2` | Antal fel i rad före första varningen |
+| `ALERT_COOLDOWN_MINUTES` | `360` | Minsta tid mellan felvarningar |
+| `ALERT_ON_RECOVERY` | `true` | Skicka mejl när synkroniseringen fungerar igen |
 
 ## Utveckling och test
 

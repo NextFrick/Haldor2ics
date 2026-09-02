@@ -3,6 +3,7 @@ import hashlib
 import tempfile
 import unittest
 import logging
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -110,6 +111,49 @@ class CalendarTests(unittest.TestCase):
         with self.assertLogs(level=logging.INFO) as captured:
             handler.log_message('%s %s %s', "GET /calendar/very-secret.ics HTTP/1.1", "200", "-")
         self.assertNotIn("very-secret", " ".join(captured.output))
+
+    def test_email_alert_threshold_and_recovery(self):
+        email = haldor2ics.EmailConfig(
+            host="smtp.example.com",
+            port=587,
+            username="sender@example.com",
+            password="secret",
+            sender="sender@example.com",
+            recipient="recipient@example.com",
+            starttls=True,
+            ssl=False,
+            failure_threshold=2,
+            cooldown_minutes=360,
+            notify_recovery=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "state.json"
+            with patch.object(haldor2ics, "STATE_FILE", state_file):
+                app = haldor2ics.Application(replace(self.config(), email=email))
+                app.state.update(consecutive_failures=1)
+                with patch.object(app, "notify", return_value=True) as notify:
+                    app.handle_failure_alert()
+                    notify.assert_not_called()
+                    app.state.update(consecutive_failures=2)
+                    app.handle_failure_alert()
+                    self.assertEqual(notify.call_count, 1)
+                    self.assertTrue(app.state.get("alert_active"))
+                    app.handle_failure_alert()
+                    self.assertEqual(notify.call_count, 1)
+                    app.handle_recovery_alert(2)
+                    self.assertEqual(notify.call_count, 2)
+                    self.assertFalse(app.state.get("alert_active"))
+
+    def test_email_is_disabled_when_smtp_variables_are_empty(self):
+        environment = {
+            "HALDOR_REFRESH_TOKEN": "token",
+            "HALDOR_STUDENT_IDS": "student",
+            "CALENDAR_SECRET": "a" * 32,
+            "SMTP_HOST": "",
+            "SMTP_TO": "",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            self.assertIsNone(haldor2ics.Config.from_environment().email)
 
 
 if __name__ == "__main__":
