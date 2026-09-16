@@ -2,6 +2,19 @@
 
 Projektet följer [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-09-16
+
+### Tillagt
+
+- Valfria e-postmeddelanden för nya Haldor-inlägg och händelser.
+- Generella e-postnotiser när antalet olästa Haldor-meddelanden ökar.
+- Beständig baslinje och deduplicering som förhindrar utskick av gammalt innehåll vid första aktiveringen.
+- Separat felstatus för inlägg, händelser och meddelanden utan att kalenderns health-status påverkas.
+
+### Säkerhet
+
+- Signerade bilageadresser och elev-ID:n inkluderas inte i e-postmeddelanden.
+
 ## [0.2.0] - 2026-09-02
 
 ### Tillagt

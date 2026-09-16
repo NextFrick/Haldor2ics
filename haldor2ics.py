@@ -25,11 +25,13 @@ from zoneinfo import ZoneInfo
 
 TOKEN_URL = "https://auth.haldor.se/connect/token"
 SCHEDULE_ROOT = "https://vhapi.haldor.se/api/Guardians/me/students"
+POSTS_ROOT = SCHEDULE_ROOT
+API_ROOT = "https://vhapi.haldor.se/api"
 CLIENT_ID = "haldor.guardian.native"
 DATA_DIR = Path("/data")
 STATE_FILE = DATA_DIR / "state.json"
 CALENDAR_FILE = DATA_DIR / "calendar.ics"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 USER_AGENT = f"haldor2ics/{VERSION}"
 
 
@@ -118,6 +120,8 @@ class Config:
     days_forward: int
     chunk_days: int
     email: EmailConfig | None = None
+    content_email_enabled: bool = False
+    posts_page_size: int = 25
 
     @classmethod
     def from_environment(cls) -> "Config":
@@ -127,6 +131,10 @@ class Config:
         secret = required("CALENDAR_SECRET")
         if len(secret) < 24 or secret.startswith("replace-"):
             raise ValueError("CALENDAR_SECRET must be a random value of at least 24 characters")
+        email = EmailConfig.from_environment()
+        content_enabled = boolean("CONTENT_EMAIL_ENABLED", False)
+        if content_enabled and email is None:
+            raise ValueError("SMTP_HOST and SMTP_TO are required when CONTENT_EMAIL_ENABLED is true")
         return cls(
             initial_refresh_token=required("HALDOR_REFRESH_TOKEN"),
             student_ids=students,
@@ -137,7 +145,9 @@ class Config:
             days_back=integer("DAYS_BACK", 14, 0, 365),
             days_forward=integer("DAYS_FORWARD", 90, 1, 730),
             chunk_days=integer("SCHEDULE_CHUNK_DAYS", 7, 1, 31),
-            email=EmailConfig.from_environment(),
+            email=email,
+            content_email_enabled=content_enabled,
+            posts_page_size=integer("POSTS_PAGE_SIZE", 25, 1, 100),
         )
 
 
@@ -174,6 +184,18 @@ class State:
             "consecutive_failures": 0,
             "alert_active": False,
             "last_alert": None,
+            "posts_initialized": False,
+            "seen_post_ids": [],
+            "last_posts_check": None,
+            "last_posts_error": None,
+            "notifications_initialized": False,
+            "seen_notification_ids": [],
+            "last_notifications_check": None,
+            "last_notifications_error": None,
+            "messages_initialized": False,
+            "unread_messages": {},
+            "last_messages_check": None,
+            "last_messages_error": None,
         }
         if STATE_FILE.exists():
             stored = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -199,7 +221,24 @@ class State:
 
     def public(self) -> dict[str, Any]:
         with self._lock:
-            return {key: self.data.get(key) for key in ("last_attempt", "last_success", "last_error", "event_count")}
+            public = {
+                key: self.data.get(key)
+                for key in ("last_attempt", "last_success", "last_error", "event_count")
+            }
+            public["email_checks"] = {
+                name: {
+                    "last_check": self.data.get(f"last_{name}_check"),
+                    "status": (
+                        "error"
+                        if self.data.get(f"last_{name}_error")
+                        else "ok"
+                        if self.data.get(f"last_{name}_check")
+                        else "not_run"
+                    ),
+                }
+                for name in ("posts", "notifications", "messages")
+            }
+            return public
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -272,6 +311,89 @@ def fetch_schedule(access_token: str, student_id: str, start: date, end: date, c
         url = f"{SCHEDULE_ROOT}/{encoded_student}/schedule/{chunk_start.isoformat()}/{chunk_end.isoformat()}?{query}"
         responses.append(request_json(url, access_token=access_token))
     return responses
+
+
+def fetch_posts(access_token: str, student_id: str, page_size: int) -> list[dict[str, Any]]:
+    encoded_student = urllib.parse.quote(student_id, safe="")
+    query = urllib.parse.urlencode({"studentId": student_id})
+    url = f"{POSTS_ROOT}/{encoded_student}/posts/page/1/size/{page_size}?{query}"
+    response = request_json(url, access_token=access_token)
+    if not isinstance(response, list):
+        raise RuntimeError("Haldor returned an unexpected posts response")
+    return [item for item in response if isinstance(item, dict) and item.get("id") is not None]
+
+
+def fetch_notifications(access_token: str, student_id: str) -> list[dict[str, Any]]:
+    query = urllib.parse.urlencode({"studentId": student_id})
+    response = request_json(f"{API_ROOT}/notifications?{query}", access_token=access_token)
+    if not isinstance(response, list):
+        raise RuntimeError("Haldor returned an unexpected notifications response")
+    return [item for item in response if isinstance(item, dict) and item.get("id") is not None]
+
+
+def fetch_unread_summary(access_token: str, student_id: str) -> dict[str, Any]:
+    query = urllib.parse.urlencode({"status": "unread", "studentId": student_id})
+    response = request_json(f"{API_ROOT}/notifications?{query}", access_token=access_token)
+    if not isinstance(response, dict):
+        raise RuntimeError("Haldor returned an unexpected unread notifications response")
+    return response
+
+
+def email_subject(prefix: str, value: str) -> str:
+    cleaned = " ".join(value.splitlines()).strip() or "Ny information"
+    return f"{prefix}{cleaned}"[:200]
+
+
+def post_email(post: dict[str, Any]) -> tuple[str, str]:
+    title = text_value(post.get("title")) or "Nytt inlägg"
+    lines = ["Nytt inlägg i Haldor", "", f"Rubrik: {title}"]
+    for label, key in (("Avsändare", "author"), ("Publicerat", "published"), ("Händelsedatum", "eventDate")):
+        value = text_value(post.get(key))
+        if value:
+            lines.append(f"{label}: {value}")
+    if post.get("important"):
+        lines.append("Viktigt: Ja")
+    description = text_value(post.get("body")) or text_value(post.get("abbreviatedDescription"))
+    if description:
+        lines.extend(("", description))
+    files = post.get("associatedFiles")
+    if isinstance(files, list):
+        names = [text_value(item.get("name")) for item in files if isinstance(item, dict)]
+        names = [name for name in names if name]
+        if names:
+            lines.extend(("", "Bilagor:", *(f"- {name}" for name in names)))
+    lines.extend(("", "Bilagelänkar inkluderas inte i mejlet av integritets- och säkerhetsskäl."))
+    return email_subject("Haldor: ", title), "\n".join(lines) + "\n"
+
+
+def notification_email(notification: dict[str, Any]) -> tuple[str, str]:
+    text = text_value(notification.get("notificationText")) or "Ny händelse"
+    lines = ["Ny händelse i Haldor", "", text]
+    shown = text_value(notification.get("showAfter")) or text_value(notification.get("created"))
+    if shown:
+        lines.extend(("", f"Tidpunkt: {shown}"))
+    reference_type = text_value(notification.get("referenceType"))
+    if reference_type:
+        lines.append(f"Typ: {reference_type}")
+    reference_url = text_value(notification.get("referenceUrl"))
+    if reference_url.startswith("/"):
+        lines.extend(("", f"Öppna i Haldor: https://vh.haldor.se{reference_url}"))
+    return email_subject("Haldor: ", text), "\n".join(lines) + "\n"
+
+
+def unread_messages_for(summary: dict[str, Any], student_id: str) -> int:
+    per_student = summary.get("notificationsPerStudent")
+    if isinstance(per_student, list):
+        for item in per_student:
+            if isinstance(item, dict) and str(item.get("studentId")) == student_id:
+                try:
+                    return max(0, int(item.get("unreadMessages", 0)))
+                except (TypeError, ValueError):
+                    return 0
+    try:
+        return max(0, int(summary.get("conversations", 0)))
+    except (TypeError, ValueError):
+        return 0
 
 
 START_KEYS = ("start", "startTime", "startDate", "startDateTime", "startsAt", "from", "begin")
@@ -463,6 +585,115 @@ class Application:
         if self.notify("Haldor2ics: synkroniseringen fungerar igen", body):
             self.state.update(alert_active=False, last_alert=None)
 
+    def sync_posts(self, access_token: str) -> None:
+        if not self.config.content_email_enabled or self.config.email is None:
+            return
+        try:
+            posts = [post for student_id in self.config.student_ids for post in fetch_posts(access_token, student_id, self.config.posts_page_size)]
+            current = {str(post["id"]) for post in posts}
+            seen = {str(value) for value in self.state.get("seen_post_ids", [])}
+            if not self.state.get("posts_initialized", False):
+                self.state.update(posts_initialized=True, seen_post_ids=sorted(current), last_posts_check=datetime.now(timezone.utc).isoformat(), last_posts_error=None)
+                logging.info("Post baseline saved for %d existing posts; no email sent", len(current))
+                return
+            for post in sorted((item for item in posts if str(item["id"]) not in seen), key=lambda item: str(item.get("published", ""))):
+                subject, body = post_email(post)
+                send_email(self.config.email, subject, body)
+                seen.add(str(post["id"]))
+                # Persist each successful send so a later SMTP error does not
+                # cause previously delivered posts to be mailed again.
+                self.state.update(seen_post_ids=sorted(seen | current)[-1000:])
+                logging.info("Post notification sent: %s", subject)
+            self.state.update(seen_post_ids=sorted(seen | current)[-1000:], last_posts_check=datetime.now(timezone.utc).isoformat(), last_posts_error=None)
+        except Exception as exc:
+            error = str(exc)[:300]
+            self.state.update(last_posts_error=error)
+            logging.error("Post synchronization failed: %s", error)
+
+    def sync_notifications(self, access_token: str) -> None:
+        if not self.config.content_email_enabled or self.config.email is None:
+            return
+        try:
+            notifications = [
+                item
+                for student_id in self.config.student_ids
+                for item in fetch_notifications(access_token, student_id)
+                if item.get("showToRecipient", True)
+            ]
+            current = {str(item["id"]) for item in notifications}
+            seen = {str(value) for value in self.state.get("seen_notification_ids", [])}
+            if not self.state.get("notifications_initialized", False):
+                self.state.update(
+                    notifications_initialized=True,
+                    seen_notification_ids=sorted(current),
+                    last_notifications_check=datetime.now(timezone.utc).isoformat(),
+                    last_notifications_error=None,
+                )
+                logging.info("Notification baseline saved for %d existing events; no email sent", len(current))
+                return
+            new_items = (item for item in notifications if str(item["id"]) not in seen)
+            for item in sorted(new_items, key=lambda value: str(value.get("created", ""))):
+                subject, body = notification_email(item)
+                send_email(self.config.email, subject, body)
+                seen.add(str(item["id"]))
+                self.state.update(seen_notification_ids=sorted(seen | current)[-1000:])
+                logging.info("Event notification sent: %s", subject)
+            self.state.update(
+                seen_notification_ids=sorted(seen | current)[-1000:],
+                last_notifications_check=datetime.now(timezone.utc).isoformat(),
+                last_notifications_error=None,
+            )
+        except Exception as exc:
+            error = str(exc)[:300]
+            self.state.update(last_notifications_error=error)
+            logging.error("Event synchronization failed: %s", error)
+
+    def sync_messages(self, access_token: str) -> None:
+        if not self.config.content_email_enabled or self.config.email is None:
+            return
+        try:
+            counts: dict[str, int] = {}
+            for student_id in self.config.student_ids:
+                summary = fetch_unread_summary(access_token, student_id)
+                counts[student_id] = unread_messages_for(summary, student_id)
+            previous_raw = self.state.get("unread_messages", {})
+            previous = previous_raw if isinstance(previous_raw, dict) else {}
+            if not self.state.get("messages_initialized", False):
+                self.state.update(
+                    messages_initialized=True,
+                    unread_messages=counts,
+                    last_messages_check=datetime.now(timezone.utc).isoformat(),
+                    last_messages_error=None,
+                )
+                logging.info("Message baseline saved; no email sent")
+                return
+            increases = 0
+            for student_id, count in counts.items():
+                try:
+                    previous_count = max(0, int(previous.get(student_id, 0)))
+                except (TypeError, ValueError):
+                    previous_count = 0
+                increases += max(0, count - previous_count)
+            if increases:
+                subject = "Haldor: nytt meddelande" if increases == 1 else f"Haldor: {increases} nya meddelanden"
+                body = (
+                    "Du har ett eller flera nya olästa meddelanden i Haldor.\n\n"
+                    "Öppna meddelanden: https://vh.haldor.se/conversations\n\n"
+                    "Haldors räknar-API visar inte avsändare eller meddelandetext.\n"
+                )
+                send_email(self.config.email, subject, body)
+            self.state.update(
+                unread_messages=counts,
+                last_messages_check=datetime.now(timezone.utc).isoformat(),
+                last_messages_error=None,
+            )
+            if increases:
+                logging.info("Message notification sent for %d new unread messages", increases)
+        except Exception as exc:
+            error = str(exc)[:300]
+            self.state.update(last_messages_error=error)
+            logging.error("Message synchronization failed: %s", error)
+
     def sync(self) -> None:
         if not self.sync_lock.acquire(blocking=False):
             return
@@ -487,6 +718,9 @@ class Application:
             previous_failures = int(self.state.get("consecutive_failures", 0))
             self.state.update(last_success=completed, last_error=None, event_count=count, consecutive_failures=0)
             logging.info("Calendar synchronized successfully (%d events)", count)
+            self.sync_posts(access_token)
+            self.sync_notifications(access_token)
+            self.sync_messages(access_token)
             self.handle_recovery_alert(previous_failures)
         except Exception as exc:
             message = str(exc)[:500]

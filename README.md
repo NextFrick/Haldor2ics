@@ -16,6 +16,7 @@ Tjänsten körs i en liten Docker-container, förnyar Haldor-sessionen automatis
 - Stabilt aktivitets-ID när Haldor tillhandahåller ett ID.
 - Health- och statuskontroller utan tokens eller student-ID:n.
 - Valfria SMTP-varningar vid upprepade synkroniseringsfel och när tjänsten återhämtar sig.
+- Valfria e-postmeddelanden om nya Haldor-inlägg, händelser och olästa meddelanden.
 - Inga externa Python-beroenden.
 
 ## Du behöver
@@ -139,7 +140,7 @@ Den första refresh-tokenen läses från `.env`. Haldor kan rotera den vid varje
 
 Vid senare omstarter används den sparade tokenen så länge värdet i `.env` är oförändrat. Om du avsiktligt ersätter tokenen i `.env` upptäcker Haldor2ics ändringen och startar en ny rotationskedja.
 
-Kör inte flera containrar mot samma konto och token. Parallella refresh-anrop kan ogiltigförklara tokenkedjan.
+Kör inte flera klienter mot samma konto och token. Parallella refresh-anrop kan ogiltigförklara tokenkedjan.
 
 Om sessionen återkallas eller löper ut hämtar du en ny refresh-token, ersätter värdet i `.env` och kör:
 
@@ -153,7 +154,7 @@ docker compose up -d --build --force-recreate
 | --- | --- |
 | `/calendar/<secret>.ics` | Prenumererbar kalenderfeed |
 | `/health` | Returnerar `200` efter första lyckade synkroniseringen |
-| `/status` | Version, senaste försök, senaste lyckade synkronisering, fel och antal aktiviteter |
+| `/status` | Version, synkronisering, antal aktiviteter och säker status för innehållskontroller |
 
 Ingen endpoint returnerar refresh-token, access-token eller student-ID.
 
@@ -185,6 +186,8 @@ SMTP_SSL=false
 ALERT_AFTER_FAILURES=2
 ALERT_COOLDOWN_MINUTES=360
 ALERT_ON_RECOVERY=true
+# Aktivera även mejl om nya inlägg, händelser och meddelanden:
+CONTENT_EMAIL_ENABLED=true
 ```
 
 Starta därefter om containern:
@@ -199,6 +202,34 @@ Lämna `SMTP_HOST` och `SMTP_TO` tomma för att stänga av funktionen. Port 587 
 Standardinställningen skickar en varning efter två fel i rad, därefter högst en ny varning var sjätte timme så länge felet kvarstår. När synkroniseringen fungerar igen skickas ett återställningsmejl. Mejl innehåller inga tokens, student-ID:n eller kalenderadresser. SMTP-fel loggas separat och påverkar inte kalendercachen.
 
 En intern e-postvarning kan inte skickas om hela containern, servern eller internetanslutningen ligger nere. Använd gärna en extern övervakning av `/health` om även sådana avbrott ska upptäckas.
+
+## Mejl om nytt innehåll (valfritt)
+
+När SMTP är konfigurerad och `CONTENT_EMAIL_ENABLED=true` bevakar Haldor2ics tre typer av innehåll för varje angivet barn:
+
+- **Inlägg:** mejlet innehåller rubrik, avsändare, publiceringstid, textutdrag, viktighetsmarkering, händelsedatum och bilagenamn.
+- **Händelser:** mejlet innehåller händelsetext, tidpunkt, typ och en länk tillbaka till Haldor.
+- **Meddelanden:** Haldors räknar-API visar inte meddelandetext eller avsändare. Därför skickas ett generellt mejl när antalet olästa meddelanden ökar, med en länk till meddelandevyn.
+
+Vid första aktiveringen sparas befintliga inlägg, händelser och meddelanderäknare som en baslinje utan utskick. Därefter används stabila ID:n för inlägg och händelser för att undvika dubbletter, även efter omstart. Signerade bilagelänkar förs avsiktligt inte vidare till e-post, eftersom de kan ge tidsbegränsad åtkomst till innehåll.
+
+Meddelandebevakningen har en begränsning: en förändring kan missas om ett gammalt meddelande markeras som läst samtidigt som ett nytt anländer mellan två synkroniseringar och antalet olästa därför inte ökar.
+
+Innehållet kontrolleras vid varje ordinarie synkronisering, så `SYNC_INTERVAL_MINUTES` avgör hur snabbt ett mejl kan komma. Starta om den enda containern med:
+
+```console
+docker compose up -d --build
+```
+
+Kontrollera sedan med:
+
+```console
+docker compose logs --tail=50 haldor2ics
+```
+
+| Variabel | Standard | Betydelse |
+| --- | --- | --- |
+| `POSTS_PAGE_SIZE` | `25` | Antal senaste inlägg per barn som läses, 1–100 |
 
 ## Konfiguration
 
@@ -227,6 +258,8 @@ En intern e-postvarning kan inte skickas om hela containern, servern eller inter
 | `ALERT_AFTER_FAILURES` | `2` | Antal fel i rad före första varningen |
 | `ALERT_COOLDOWN_MINUTES` | `360` | Minsta tid mellan felvarningar |
 | `ALERT_ON_RECOVERY` | `true` | Skicka mejl när synkroniseringen fungerar igen |
+| `CONTENT_EMAIL_ENABLED` | `false` | Skicka e-post för nytt innehåll; kräver SMTP-inställningar |
+| `POSTS_PAGE_SIZE` | `25` | Antal senaste inlägg per barn |
 
 ## Utveckling och test
 
