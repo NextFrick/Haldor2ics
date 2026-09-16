@@ -2,6 +2,18 @@
 
 Projektet följer [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-09-16
+
+### Tillagt
+
+- Separat `CONTENT_INTERVAL_MINUTES` för inlägg, händelser och meddelanden.
+- Kortlivad återanvändning av access-token mellan innehållskontroller för att undvika onödig tokenrotation.
+
+### Ändrat
+
+- Kalendern använder fortsatt `SYNC_INTERVAL_MINUTES`, medan innehåll kontrolleras var femte minut som standard.
+- Lägsta tillåtna innehållsintervall är fem minuter för att begränsa belastningen på Haldors odokumenterade API.
+
 ## [0.3.0] - 2026-09-16
 
 ### Tillagt

@@ -11,6 +11,7 @@ import smtplib
 import ssl
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,7 +32,7 @@ CLIENT_ID = "haldor.guardian.native"
 DATA_DIR = Path("/data")
 STATE_FILE = DATA_DIR / "state.json"
 CALENDAR_FILE = DATA_DIR / "calendar.ics"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 USER_AGENT = f"haldor2ics/{VERSION}"
 
 
@@ -121,6 +122,7 @@ class Config:
     chunk_days: int
     email: EmailConfig | None = None
     content_email_enabled: bool = False
+    content_minutes: int = 5
     posts_page_size: int = 25
 
     @classmethod
@@ -147,6 +149,7 @@ class Config:
             chunk_days=integer("SCHEDULE_CHUNK_DAYS", 7, 1, 31),
             email=email,
             content_email_enabled=content_enabled,
+            content_minutes=integer("CONTENT_INTERVAL_MINUTES", 5, 5, 1440),
             posts_page_size=integer("POSTS_PAGE_SIZE", 25, 1, 100),
         )
 
@@ -283,16 +286,20 @@ def request_json(url: str, *, data: dict[str, str] | None = None, access_token: 
         raise RuntimeError(f"Could not reach Haldor: {exc.reason}") from exc
 
 
-def refresh_access_token(refresh_token: str) -> tuple[str, str]:
+def refresh_access_token(refresh_token: str) -> tuple[str, str, int]:
     response = request_json(
         TOKEN_URL,
         data={"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": refresh_token},
     )
     access = response.get("access_token") if isinstance(response, dict) else None
     rotated = response.get("refresh_token") if isinstance(response, dict) else None
+    try:
+        lifetime = int(response.get("expires_in", 300)) if isinstance(response, dict) else 300
+    except (TypeError, ValueError):
+        lifetime = 300
     if not access:
         raise RuntimeError("Haldor token response did not contain an access token")
-    return str(access), str(rotated or refresh_token)
+    return str(access), str(rotated or refresh_token), max(60, lifetime)
 
 
 def date_chunks(start: date, end: date, chunk_days: int) -> Iterable[tuple[date, date]]:
@@ -536,6 +543,19 @@ class Application:
         self.state = State(config.initial_refresh_token)
         self.stop = threading.Event()
         self.sync_lock = threading.Lock()
+        self._access_token: str | None = None
+        self._access_token_valid_until = 0.0
+
+    def access_token(self, *, force_refresh: bool = False) -> str:
+        now = time.monotonic()
+        if not force_refresh and self._access_token and now < self._access_token_valid_until:
+            return self._access_token
+        access_token, refresh_token, lifetime = refresh_access_token(self.state.token())
+        # Persist a rotated refresh token before any later operation can fail.
+        self.state.update(refresh_token=refresh_token)
+        self._access_token = access_token
+        self._access_token_valid_until = now + max(30, lifetime - 60)
+        return access_token
 
     def notify(self, subject: str, body: str) -> bool:
         if self.config.email is None:
@@ -694,15 +714,10 @@ class Application:
             self.state.update(last_messages_error=error)
             logging.error("Message synchronization failed: %s", error)
 
-    def sync(self) -> None:
-        if not self.sync_lock.acquire(blocking=False):
-            return
+    def sync_calendar(self, access_token: str) -> None:
         attempted = datetime.now(timezone.utc).isoformat()
         try:
             self.state.update(last_attempt=attempted)
-            access_token, refresh_token = refresh_access_token(self.state.token())
-            # Persist a rotated token before any later operation can fail.
-            self.state.update(refresh_token=refresh_token)
             today = datetime.now(ZoneInfo(os.getenv("TZ", "Europe/Stockholm"))).date()
             start = today - timedelta(days=self.config.days_back)
             end = today + timedelta(days=self.config.days_forward)
@@ -718,9 +733,6 @@ class Application:
             previous_failures = int(self.state.get("consecutive_failures", 0))
             self.state.update(last_success=completed, last_error=None, event_count=count, consecutive_failures=0)
             logging.info("Calendar synchronized successfully (%d events)", count)
-            self.sync_posts(access_token)
-            self.sync_notifications(access_token)
-            self.sync_messages(access_token)
             self.handle_recovery_alert(previous_failures)
         except Exception as exc:
             message = str(exc)[:500]
@@ -728,13 +740,60 @@ class Application:
             failures = int(self.state.get("consecutive_failures", 0)) + 1
             self.state.update(last_error=message, consecutive_failures=failures)
             self.handle_failure_alert()
+
+    def sync(self, *, calendar: bool = True, content: bool = True) -> None:
+        if not self.sync_lock.acquire(blocking=False):
+            return
+        try:
+            try:
+                access_token = self.access_token(force_refresh=calendar)
+            except Exception as exc:
+                message = str(exc)[:500]
+                if calendar:
+                    failures = int(self.state.get("consecutive_failures", 0)) + 1
+                    self.state.update(
+                        last_attempt=datetime.now(timezone.utc).isoformat(),
+                        last_error=message,
+                        consecutive_failures=failures,
+                    )
+                    logging.error("Calendar synchronization failed: %s", message)
+                    self.handle_failure_alert()
+                if content and self.config.content_email_enabled:
+                    self.state.update(
+                        last_posts_error=message,
+                        last_notifications_error=message,
+                        last_messages_error=message,
+                    )
+                    logging.error("Content synchronization authentication failed: %s", message)
+                return
+            if calendar:
+                self.sync_calendar(access_token)
+            if content:
+                self.sync_posts(access_token)
+                self.sync_notifications(access_token)
+                self.sync_messages(access_token)
         finally:
             self.sync_lock.release()
 
     def run_scheduler(self) -> None:
+        next_calendar = time.monotonic()
+        next_content = next_calendar
         while not self.stop.is_set():
-            self.sync()
-            self.stop.wait(self.config.sync_minutes * 60)
+            now = time.monotonic()
+            calendar_due = now >= next_calendar
+            content_due = self.config.content_email_enabled and now >= next_content
+            if calendar_due or content_due:
+                self.sync(calendar=calendar_due, content=content_due)
+                completed = time.monotonic()
+                if calendar_due:
+                    next_calendar = completed + self.config.sync_minutes * 60
+                if content_due:
+                    next_content = completed + self.config.content_minutes * 60
+                continue
+            next_due = next_calendar
+            if self.config.content_email_enabled:
+                next_due = min(next_due, next_content)
+            self.stop.wait(max(0.1, next_due - now))
 
     def healthy(self) -> bool:
         public = self.state.public()
@@ -809,7 +868,11 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    logging.info("haldor2ics listening on port 8080")
+    logging.info(
+        "haldor2ics listening on port 8080 (calendar every %d min, content %s)",
+        config.sync_minutes,
+        f"every {config.content_minutes} min" if config.content_email_enabled else "disabled",
+    )
     try:
         server.serve_forever()
     finally:

@@ -188,6 +188,7 @@ ALERT_COOLDOWN_MINUTES=360
 ALERT_ON_RECOVERY=true
 # Aktivera även mejl om nya inlägg, händelser och meddelanden:
 CONTENT_EMAIL_ENABLED=true
+CONTENT_INTERVAL_MINUTES=5
 ```
 
 Starta därefter om containern:
@@ -215,7 +216,16 @@ Vid första aktiveringen sparas befintliga inlägg, händelser och meddelanderä
 
 Meddelandebevakningen har en begränsning: en förändring kan missas om ett gammalt meddelande markeras som läst samtidigt som ett nytt anländer mellan två synkroniseringar och antalet olästa därför inte ökar.
 
-Innehållet kontrolleras vid varje ordinarie synkronisering, så `SYNC_INTERVAL_MINUTES` avgör hur snabbt ett mejl kan komma. Starta om den enda containern med:
+Kalendern kontrolleras enligt `SYNC_INTERVAL_MINUTES`, medan inlägg, händelser och meddelanden kontrolleras separat enligt `CONTENT_INTERVAL_MINUTES`. Standardvärdet för innehåll är fem minuter och den nedre gränsen är fem minuter. Båda körs fortfarande i samma container och delar en samordnad Haldor-session.
+
+Exempel med kalender var 30:e minut och innehåll var femte minut:
+
+```dotenv
+SYNC_INTERVAL_MINUTES=30
+CONTENT_INTERVAL_MINUTES=5
+```
+
+Starta om den enda containern med:
 
 ```console
 docker compose up -d --build
@@ -259,6 +269,7 @@ docker compose logs --tail=50 haldor2ics
 | `ALERT_COOLDOWN_MINUTES` | `360` | Minsta tid mellan felvarningar |
 | `ALERT_ON_RECOVERY` | `true` | Skicka mejl när synkroniseringen fungerar igen |
 | `CONTENT_EMAIL_ENABLED` | `false` | Skicka e-post för nytt innehåll; kräver SMTP-inställningar |
+| `CONTENT_INTERVAL_MINUTES` | `5` | Intervall för inlägg, händelser och meddelanden; minst 5 minuter |
 | `POSTS_PAGE_SIZE` | `25` | Antal senaste inlägg per barn |
 
 ## Utveckling och test

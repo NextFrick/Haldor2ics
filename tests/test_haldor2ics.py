@@ -187,6 +187,17 @@ class CalendarTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SMTP_HOST and SMTP_TO"):
                 haldor2ics.Config.from_environment()
 
+    def test_content_interval_has_five_minute_lower_bound(self):
+        environment = {
+            "HALDOR_REFRESH_TOKEN": "token",
+            "HALDOR_STUDENT_IDS": "student",
+            "CALENDAR_SECRET": "a" * 32,
+            "CONTENT_INTERVAL_MINUTES": "1",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            with self.assertRaisesRegex(ValueError, "CONTENT_INTERVAL_MINUTES must be between 5 and 1440"):
+                haldor2ics.Config.from_environment()
+
     def test_post_email_uses_post_id_content_but_never_attachment_url(self):
         subject, body = haldor2ics.post_email({
             "id": 42,
@@ -280,6 +291,37 @@ class CalendarTests(unittest.TestCase):
                     self.assertEqual(send.call_count, 1)
                     self.assertEqual(send.call_args.args[0], self.email_config())
                     self.assertEqual(send.call_args.args[1], "Haldor: nytt meddelande")
+
+    def test_access_token_is_reused_between_content_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "state.json"
+            with patch.object(haldor2ics, "STATE_FILE", state_file), patch.object(
+                haldor2ics, "refresh_access_token", return_value=("access", "rotated", 3600)
+            ) as refresh:
+                app = haldor2ics.Application(self.config())
+                self.assertEqual(app.access_token(), "access")
+                self.assertEqual(app.access_token(), "access")
+                self.assertEqual(refresh.call_count, 1)
+                app.access_token(force_refresh=True)
+                self.assertEqual(refresh.call_count, 2)
+
+    def test_content_only_cycle_does_not_refresh_calendar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "state.json"
+            with patch.object(haldor2ics, "STATE_FILE", state_file):
+                app = haldor2ics.Application(replace(
+                    self.config(), email=self.email_config(), content_email_enabled=True
+                ))
+                with patch.object(app, "access_token", return_value="access"), patch.object(
+                    app, "sync_calendar"
+                ) as calendar, patch.object(app, "sync_posts") as posts, patch.object(
+                    app, "sync_notifications"
+                ) as notifications, patch.object(app, "sync_messages") as messages:
+                    app.sync(calendar=False, content=True)
+                calendar.assert_not_called()
+                posts.assert_called_once_with("access")
+                notifications.assert_called_once_with("access")
+                messages.assert_called_once_with("access")
 
 
 if __name__ == "__main__":
